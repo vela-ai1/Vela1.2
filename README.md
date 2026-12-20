@@ -15,6 +15,23 @@ Windows-only and runs entirely from Python.
 
 ---
 
+## Download for Windows
+
+Grab the latest build from **[GitHub Releases](https://github.com/vela-ai1/Vela1.2/releases/latest)** (v1.0.0):
+
+| Asset | What it is |
+| --- | --- |
+| `Vela-Setup-1.0.0.exe` | Recommended installer for Windows 10/11 (64-bit). Per-user, no admin needed; bundles `Vela.exe`, `_internal\` and the offline voice model. |
+| `Vela-1.0.0-portable-win64.zip` | Portable build — unzip anywhere and run `Vela.exe` (keeps `_internal\` beside it). |
+| `Vela.exe` | Launcher only; needs the `_internal` folder from the portable zip next to it. |
+| `models-base.en.zip` | Offline speech model for source checkouts — unzip into `models\base.en`. |
+
+The compiled binaries and the ~145 MB speech model are attached to the release
+instead of committed to git because GitHub rejects individual files over 100 MB
+in the repository tree.
+
+---
+
 ## Highlights
 
 - **Notch UI** — frameless, always-on-top, translucent black pill that expands
@@ -56,7 +73,9 @@ Windows-only and runs entirely from Python.
 
 ### Install the Windows build (no Python needed)
 
-Run `installer\Output\Vela-Setup-1.0.0.exe` (built with `build_installer.bat`).
+Download `Vela-Setup-1.0.0.exe` from
+[GitHub Releases](https://github.com/vela-ai1/Vela1.2/releases/latest) (or run
+`installer\Output\Vela-Setup-1.0.0.exe` if you built it locally).
 It installs Vela per-user to `%LOCALAPPDATA%\Programs\Vela` with Start Menu and
 optional desktop/startup shortcuts. Everything needed for instant commands,
 screen use, system-wide search, offline speech recognition and offline
