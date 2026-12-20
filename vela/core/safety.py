@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 # Actions that never need confirmation on their own.
-_SAFE_TYPES = {"wait", "scroll", "move", "finish", "screenshot"}
+_SAFE_TYPES = {"wait", "scroll", "move", "finish", "screenshot", "find"}
 
 # Words in the plan / action payload that mark a consequential step.
 _RISKY_PHRASES = [

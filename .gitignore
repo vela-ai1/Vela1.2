@@ -27,8 +27,17 @@ htmlcov/
 # Build artifacts
 build/
 dist/
+build_log.txt
+installer/Output/
 *.egg-info/
 *.spec
+!packaging/vela.spec
+
+# Bundled model binaries (large; downloaded/kept out of git)
+models/
+
+# Local packaging tools
+.tools/
 
 # Editors / OS
 .vscode/

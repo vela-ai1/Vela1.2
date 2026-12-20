@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -11,6 +12,9 @@ from pathlib import Path
 
 _URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 _DOMAIN = re.compile(r"^[\w-]+(\.[\w-]+)+([/?#].*)?$", re.IGNORECASE)
+_PS = (Path(os.environ.get("SystemRoot", r"C:\Windows"))
+       / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+_CREATE_NO_WINDOW = 0x08000000
 
 _KNOWN: dict[str, str] = {
     "notepad": "notepad.exe",
@@ -98,24 +102,80 @@ def _start_menu_index() -> list[tuple[str, str]]:
     return items
 
 
+def start_menu_entries() -> list[tuple[str, str]]:
+    """(display name, shortcut path) for every Start Menu shortcut."""
+    return list(_start_menu_index())
+
+
+@lru_cache(maxsize=1)
+def start_apps_entries() -> list[tuple[str, str]]:
+    """Apps shown in the Start menu (Win32 + UWP), via ``Get-StartApps``.
+
+    UWP entries are returned as ``shell:AppsFolder\\<AppUserModelId>`` targets;
+    Win32 entries are returned as their executable/folder path when known.
+    """
+    if not _PS.exists():
+        return []
+    script = (
+        "$OutputEncoding = [Console]::OutputEncoding = "
+        "[System.Text.UTF8Encoding]::new($false); "
+        "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"
+    )
+    try:
+        res = subprocess.run(
+            [str(_PS), "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+    try:
+        data = json.loads(res.stdout.decode("utf-8", "replace") or "[]")
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    out: list[tuple[str, str]] = []
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or "").strip()
+        app_id = str(item.get("AppID") or "").strip()
+        if not name or not app_id:
+            continue
+        if re.match(r"^(?:[a-zA-Z]:\\|\\\\)", app_id):
+            target = app_id
+        else:
+            target = "shell:AppsFolder\\" + app_id
+        out.append((name, target))
+    return out
+
+
 def _best_start_menu_match(query: str) -> str | None:
     q = query.casefold().strip()
     if not q:
         return None
     q_tokens = [t for t in re.split(r"[\s._-]+", q) if t]
+    q_compact = q.replace(" ", "")
     best: tuple[int, str] | None = None
     for name, path in _start_menu_index():
+        name_compact = name.replace(" ", "")
         score = 0
-        if name == q:
+        if name == q or (q_compact and name_compact == q_compact):
             score = 100
-        elif name.startswith(q):
-            score = 82 - min(12, len(name) - len(q))
-        elif q in name:
-            score = 60 - min(20, name.index(q))
+        elif name.startswith(q) or (q_compact and name_compact.startswith(q_compact)):
+            score = 82 - min(12, max(0, len(name) - len(q)))
+        elif q in name or (q_compact and q_compact in name_compact):
+            score = 60 - min(20, name.index(q) if q in name else name_compact.index(q_compact))
         else:
             n_tokens = set(re.split(r"[\s._-]+", name))
             if q_tokens and all(t in n_tokens for t in q_tokens):
                 score = 45
+            elif q_tokens and all(
+                any(word.startswith(t) for word in n_tokens) for t in q_tokens
+            ):
+                score = 55
         if score and (best is None or score > best[0]):
             best = (score, path)
     return best[1] if best else None
@@ -140,7 +200,7 @@ def _app_paths_registry(target: str) -> str | None:
     return None
 
 
-def resolve(target: str) -> str:
+def resolve(target: str, *, min_index_score: float = 430.0, use_index: bool = True) -> str:
     """Turn a human target into something os.startfile can launch."""
     raw = target.strip().strip('"').strip("'")
     if not raw:
@@ -156,8 +216,10 @@ def resolve(target: str) -> str:
 
     if _URL_SCHEME.match(raw):
         return raw
-    if low in _FOLDERS:
-        folder = Path.home() / _FOLDERS[low]
+    alias = re.sub(r"^(?:my|the)\s+", "", low)
+    alias = re.sub(r"\s+(?:folder|directory)$", "", alias)
+    if alias in _FOLDERS:
+        folder = Path.home() / _FOLDERS[alias]
         if folder.exists():
             return str(folder)
     if low in _THIS_PC:
@@ -182,12 +244,32 @@ def resolve(target: str) -> str:
     if which:
         return which
 
+    # Last stop: the local system index (Start Menu, UWP apps, and indexed
+    # files/folders across fixed drives). Imported lazily to avoid a cycle.
+    if use_index:
+        try:
+            from ..core import indexer
+
+            hit = indexer.resolve_target(raw, min_score=min_index_score)
+            if hit is not None:
+                return hit.path
+        except Exception:
+            pass
+
     raise OpenError(f"I couldn't find an app, folder or file called “{raw}”.")
 
 
 def open_target(target: str) -> str:
     """Launch a target and return a friendly label for the UI."""
     resolved = resolve(target)
+    if resolved.casefold().startswith("shell:"):
+        try:
+            subprocess.Popen(
+                ["explorer.exe", resolved], creationflags=_CREATE_NO_WINDOW,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise OpenError(f"Couldn't open {target!r}: {exc}") from exc
+        return target.strip().strip('"').strip("'")
     try:
         _start(resolved)
     except OSError as exc:

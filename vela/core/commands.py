@@ -5,6 +5,7 @@ These run through the exact same safety gate and executor as model actions.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from urllib.parse import quote_plus
@@ -13,7 +14,7 @@ from ..winapi import input as win_input
 
 HELP_TEXT = (
     "I can control this PC for you. Instant commands: “open chrome”, “close notepad”, "
-    "“type hello”, “press ctrl+s”, “scroll down”, “take a screenshot”, "
+    "“find budget”, “type hello”, “press ctrl+s”, “scroll down”, “take a screenshot”, "
     "“search for the weather”, “volume up”, “lock”. For anything else, connect a model in Settings and just ask."
 )
 
@@ -32,6 +33,8 @@ SUGGESTION_COMMANDS: tuple[str, ...] = (
     "close notepad",
     "close file explorer",
     "close calculator",
+    "find ",
+    "search files for ",
     "search for ",
     "type ",
     "press ctrl+s",
@@ -92,6 +95,152 @@ def suggest_commands(text: str, limit: int = 4) -> list[str]:
         scored.append((rank, len(sc), cmd))
     scored.sort(key=lambda item: (item[0], item[1], item[2]))
     return [cmd for _rank, _ln, cmd in scored[:limit]]
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    """One row in the typing/speech suggestion panel."""
+
+    value: str                 # command to run (or complete, for templates)
+    label: str                 # what the user sees
+    hint: str = ""             # dim right-aligned hint, e.g. file location
+    template: bool = False     # fill into the input instead of running
+
+
+def _short_location(kind: str, path: str) -> str:
+    if kind == "app":
+        return "App"
+    parent = os.path.dirname(path)
+    home = str(os.path.expanduser("~"))
+    if parent.casefold().startswith(home.casefold()):
+        parent = "~" + parent[len(home):]
+    if len(parent) > 36:
+        parent = "…" + parent[-35:]
+    label = "Folder" if kind == "folder" else "File"
+    return f"{label} · {parent}" if parent else label
+
+
+def _entry_suggestion(entry) -> Suggestion:
+    # Always quote: the parser strips outer quotes, and a quoted path survives
+    # spaces, commas, and words like "and" that otherwise split commands.
+    value = f'open "{entry.path}"'
+    return Suggestion(
+        value=value,
+        label=f"Open {entry.name}",
+        hint=_short_location(entry.kind, entry.path),
+    )
+
+
+def _clean_file_query(raw: str) -> str:
+    """Clean a spoken/typed file/app query: “the budget file” -> “budget”."""
+    raw = (raw or "").strip().strip('"').strip("'").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(
+        r"^(?:(?:the|my|a|an)\s+)?(?:(?:file|folder|directory|app|application|program)\s+"
+        r"(?:named\s+|called\s+)?)(?=\S)",
+        "", raw, flags=re.I,
+    ).strip()
+    cleaned = re.sub(r"^(?:the|my|a|an)\s+", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(
+        r"^(.*\S)\s+(?:file|folder|directory|app|application|program)$",
+        r"\1", cleaned, flags=re.I,
+    ).strip()
+    return cleaned or raw
+
+
+def _entry_query(text: str) -> str:
+    """Extract the file/app query from an explicit open/find command."""
+    q = (text or "").strip()
+    if not q:
+        return ""
+    m = re.match(r"^(?:open|launch|start|run|go\s+to)\s+(?:up\s+)?(.*)$", q, re.I)
+    if m:
+        raw = m.group(1)
+    else:
+        fm = _FIND_RE.match(q)
+        if not fm:
+            return ""
+        raw = fm.group(1)
+    return _clean_file_query(raw)
+
+
+def _command_prefix_only(text: str) -> bool:
+    """True for partial command keywords like “open” or “cl” (no index noise)."""
+    q = " ".join((text or "").split()).casefold()
+    if not q:
+        return False
+    return any(cmd.casefold().startswith(q) for cmd in SUGGESTION_COMMANDS)
+
+
+def suggest_all(text: str, limit: int = 5, *, include_index: bool = True) -> list[Suggestion]:
+    """Command completions + local apps/files/folders matching typed text.
+
+    Command suggestions come first; index hits are appended and de-duplicated.
+    Free-form payloads (``type ...``, ``search for ...``) stay command-free.
+    ``include_index=False`` gives the instant command-only rows used while the
+    indexed search runs after a short typing debounce.
+    """
+    raw = (text or "").strip()
+    if not raw or limit <= 0:
+        return []
+    items: list[Suggestion] = [
+        Suggestion(
+            value=cmd,
+            label=cmd.rstrip() + (" …" if cmd.endswith(" ") else ""),
+            template=cmd.endswith(" "),
+        )
+        for cmd in suggest_commands(raw, limit=limit)
+    ]
+    if not include_index or len(raw) < 2:
+        return items[:limit]
+
+    explicit = _entry_query(raw)
+    if explicit:
+        query = explicit
+        max_entries = limit
+    else:
+        if re.match(r"^(?:type|write|enter|search\s+for|look\s+up|google)\b", raw, re.I):
+            max_entries = 0
+            query = ""
+        elif commands_prefix(raw) or _command_prefix_only(raw):
+            max_entries = 0
+            query = ""
+        else:
+            query = raw
+            max_entries = min(2, limit)
+    if max_entries <= 0 or len(query.strip()) < 2:
+        return items[:limit]
+
+    try:
+        from . import indexer
+
+        entries = indexer.search(query, limit=max_entries + len(items))
+    except Exception:
+        entries = []
+
+    seen_values = {s.value.casefold() for s in items}
+    seen_rows = {(s.label.casefold(), s.hint.casefold()) for s in items}
+    for entry in entries:
+        item = _entry_suggestion(entry)
+        value_cf = item.value.casefold()
+        row_key = (item.label.casefold(), item.hint.casefold())
+        if value_cf in seen_values or row_key in seen_rows:
+            continue
+        if f"open {entry.name}".casefold() in seen_values:
+            continue
+        items.append(item)
+        seen_values.add(value_cf)
+        seen_rows.add(row_key)
+        if len(items) >= limit:
+            break
+    return items[:limit]
+
+
+def commands_prefix(text: str) -> bool:
+    """True when more typed text would be a web/action payload, not a name."""
+    return bool(re.match(r"^(?:search(?:\s+the\s+web)?(?:\s+for)?|look\s+up|google)\s+\S",
+                         (text or "").strip(), re.I))
 
 
 @dataclass
@@ -176,6 +325,11 @@ _SCROLL_RE = re.compile(
 _TYPE_RE = re.compile(r"^(?:type|write|enter)\s+(.+)$", re.I | re.S)
 _PRESS_RE = re.compile(r"^(?:press|hit)\s+(.+)$", re.I)
 _OPEN_RE = re.compile(r"^(?:open|launch|start|run|go to)\s+(?:up\s+)?(.+)$", re.I)
+_FIND_RE = re.compile(
+    r"^(?:find|locate|look\s+for|search\s+(?:(?:my|the)\s+)?"
+    r"(?:computer|pc|system|files?|folders?)(?:\s+for)?)\s+(.+)$",
+    re.I,
+)
 _CLOSE_RE = re.compile(r"^(?:close|quit|exit)\s+(.+)$", re.I)
 _SEARCH_RE = re.compile(r"^(?:search(?:\s+the\s+web)?(?:\s+for)?|look\s+up|google)\s+(.+)$", re.I)
 _SCREENSHOT_RE = re.compile(
@@ -283,6 +437,12 @@ def _parse_one(seg: str) -> list[dict] | str | None:
         if prefix == "double":
             return [{"type": "click", "button": "left", "count": 2}]
         return [{"type": "click", "button": "left", "count": 1}]
+
+    m = _FIND_RE.match(seg.strip())
+    if m:
+        query = _clean_file_query(m.group(1))
+        if query and len(query) <= 200:
+            return [{"type": "find", "query": query}]
 
     m = _SEARCH_RE.match(seg.strip())
     if m:

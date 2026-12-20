@@ -23,13 +23,20 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 :deps
-echo Installing dependencies...
+echo Installing dependencies (core + offline voice + build tools)...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+".venv\Scripts\python.exe" -m pip install -r requirements-voice.txt
 if errorlevel 1 (
     echo Dependency installation failed.
     pause
     exit /b 1
+)
+
+echo Downloading bundled offline speech model (base.en, ~145 MB)...
+".venv\Scripts\python.exe" packaging\fetch_model.py
+if errorlevel 1 (
+    echo [!] Offline speech model download failed - Vela will still run,
+    echo     but local voice input needs it. Re-run packaging\fetch_model.py later.
 )
 
 echo Running Vela self-test...

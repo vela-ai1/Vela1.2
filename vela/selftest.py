@@ -70,6 +70,17 @@ def test_config_roundtrip() -> None:
                 }
             })
             assert legacy.api_key() == "legacy-openai-key"
+            # Existing configs get bundled offline voice turned on once.
+            assert legacy.get("voice", "enabled") is True
+            assert legacy.get("voice", "speak") is True
+            assert legacy.data.get("schema") == config_mod.SCHEMA_VERSION
+            # A user who later switches voice off keeps it off.
+            opted_out = config_mod.Config({
+                "schema": config_mod.SCHEMA_VERSION,
+                "voice": {"enabled": False, "speak": False},
+            })
+            assert opted_out.get("voice", "enabled") is False
+            assert opted_out.get("voice", "speak") is False
             legacy.set("model", "provider", "nvidia")
             assert legacy.stored_api_key() == ""
             legacy.set_api_key("nvapi-legacy-789")
@@ -219,6 +230,15 @@ def test_instant_commands() -> None:
     assert one("close window")["keys"] == "alt+f4"
     assert one("open c drive")["target"] == "c drive"
 
+    # whole-system find / search commands
+    assert one("find budget") == {"type": "find", "query": "budget"}
+    assert one("find the budget report") == {"type": "find", "query": "budget report"}
+    assert one("locate report.pdf") == {"type": "find", "query": "report.pdf"}
+    assert one("search files for budget") == {"type": "find", "query": "budget"}
+    assert one("search my computer for budget") == {"type": "find", "query": "budget"}
+    assert one("search the web for cats")["target"].startswith("https://www.google.com/search")
+    assert one("find")["keys"] == "ctrl+f"
+
     # sequences
     inst = commands.parse_instant("open chrome and search for cute cats")
     assert inst is not None and len(inst.actions) == 2
@@ -276,6 +296,108 @@ def test_command_suggestions() -> None:
         assert commands.parse_instant(cmd) is not None, cmd
     for template in ("type ", "search for "):
         assert commands.parse_instant(template + "hello") is not None, template
+    # Template completions are labelled with an ellipsis for the UI.
+    suggestions = commands.suggest_all("sea", limit=4)
+    assert suggestions and suggestions[0].template and suggestions[0].value == "search for "
+    assert suggestions[0].label == "search for …"
+
+
+def test_system_index_search_and_open() -> None:
+    import time
+
+    from .core import actions, commands, indexer
+    from .winapi import apps
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        docs = root / "Documents"
+        projects = docs / "Projects"
+        desktop = root / "Desktop"
+        projects.mkdir(parents=True)
+        desktop.mkdir()
+        budget = docs / "budget_2026.xlsx"
+        budget.write_text("x", encoding="utf-8")
+        notes = desktop / "Note Pad Notes.txt"
+        notes.write_text("x", encoding="utf-8")
+        report_a = docs / "report.pdf"
+        report_b = desktop / "report.pdf"
+        report_a.write_text("a", encoding="utf-8")
+        report_b.write_text("b", encoding="utf-8")
+        receipt = docs / "receipt.pdf"
+        receipt.write_text("r", encoding="utf-8")
+        noise = root / "node_modules" / "hidden_dependency.js"
+        noise.parent.mkdir()
+        noise.write_text("x", encoding="utf-8")
+        (root / ".git").mkdir()
+        (root / ".git" / "config").write_text("x", encoding="utf-8")
+
+        entries, partial = indexer.build_index(
+            roots=[root], include_apps=False, include_shell=False, include_drives=False
+        )
+        assert not partial
+        names = {e.name for e in entries}
+        assert "budget_2026.xlsx" in names, names
+        assert "Projects" in names, names
+        assert "hidden_dependency.js" not in names, "node_modules should be skipped"
+        assert "config" not in names, ".git should be skipped"
+
+        idx = indexer.SystemIndex(root / "index.json")
+        idx.publish(entries, built=time.time(), truncated=False, persist=True)
+        # Persistence round-trip.
+        idx2 = indexer.SystemIndex(root / "index.json")
+        assert idx2.entry_count == len(entries)
+        assert [e.name for e in idx2.search("budget", limit=3)] == ["budget_2026.xlsx"]
+        assert idx2.search("proj", limit=3)[0].name == "Projects"
+        assert idx2.search("note pad", limit=3)[0].name == "Note Pad Notes.txt"
+        # Same-named files in different folders are both kept.
+        reports = idx2.search("report", limit=5)
+        assert {e.path for e in reports} == {str(report_a), str(report_b)}, reports
+        # Small typos still find the file.
+        assert idx2.search("reciept", limit=3)[0].name == "receipt.pdf"
+
+        old_index = indexer.INDEX
+        try:
+            indexer.INDEX = idx2
+            # Resolve by file/folder name through the system index.
+            assert apps.resolve("budget_2026") == str(budget)
+            assert apps.resolve("the file budget_2026") == str(budget)
+            assert apps.resolve("note pad notes") == str(notes)
+            assert apps.resolve("projects folder") == str(projects)
+            # Spoken "open …" only auto-runs known apps (not index guesses).
+            try:
+                apps.resolve("budget_2026", use_index=False)
+            except apps.OpenError:
+                pass
+            else:
+                raise AssertionError("use_index=False must not fall back to the index")
+            # Weak fuzzy guesses should not be considered a confident spoken match.
+            try:
+                apps.resolve("budget something else entirely", min_index_score=760.0)
+            except apps.OpenError:
+                pass
+            else:
+                raise AssertionError("weak match should not resolve confidently")
+
+            # Find action reports matches without opening anything.
+            ok, msg = actions.execute_action({"type": "find", "query": "budget"}, (0, 0, 100, 100))
+            assert ok and "budget_2026.xlsx" in msg, msg
+            ok, msg = actions.execute_action({"type": "find", "query": "zzzznotfound"}, (0, 0, 100, 100))
+            assert not ok and "couldn't find" in msg, msg
+
+            # Suggestions contain indexed files/folders with labels + hints.
+            sug = commands.suggest_all("bud", limit=4)
+            assert any(s.label == "Open budget_2026.xlsx" and "File" in s.hint for s in sug), sug
+            sug = commands.suggest_all("find report", limit=5)
+            report_rows = [s for s in sug if s.label == "Open report.pdf"]
+            assert len(report_rows) == 2, sug
+            assert len({s.hint for s in report_rows}) == 2, report_rows
+            # Partial command keywords don't pull in unrelated index rows.
+            assert all(not s.label.startswith("Open ") for s in commands.suggest_all("open", limit=4))
+        finally:
+            indexer.INDEX = old_index
+        # A missing cache file loads cleanly as empty.
+        empty = indexer.SystemIndex(root / "does_not_exist.json")
+        assert empty.entry_count == 0 and empty.search("budget") == []
 
 
 def test_keymap_invalid() -> None:
@@ -496,10 +618,22 @@ def test_voice_and_tts_capabilities() -> None:
     from .core import tts, voice
 
     ok, msg = voice.voice_supported()
-    assert isinstance(ok, bool) and isinstance(msg, str)
-    assert isinstance(tts.tts_supported(), bool)
-    ok2, msg2 = voice.stt_supported(Config())
-    assert isinstance(ok2, bool) and isinstance(msg2, str)
+    assert ok and isinstance(msg, str), msg
+    assert tts.tts_supported(), "pyttsx3 (Windows SAPI) should be available"
+    cfg = Config()
+    assert cfg.get("voice", "enabled") is True
+    assert cfg.get("voice", "engine") == "local"
+    assert cfg.get("voice", "local_model") == "base.en"
+    assert cfg.get("voice", "speak") is True
+    ok2, msg2 = voice.stt_supported(cfg)
+    assert ok2 and isinstance(msg2, str), msg2
+    bundled = voice.bundled_model_path("base.en")
+    assert bundled.is_dir() and (bundled / "model.bin").is_file(), (
+        f"bundled offline speech model missing at {bundled}"
+    )
+    resolved = voice.resolve_local_model("base.en")
+    assert Path(resolved).resolve() == bundled.resolve(), resolved
+    assert voice.local_model_available("base.en")
 
 
 def test_version() -> None:
@@ -514,6 +648,7 @@ TESTS = [
     ("app data + log path resolution", test_paths_resolution),
     ("instant commands", test_instant_commands),
     ("typing suggestions", test_command_suggestions),
+    ("system index search + open", test_system_index_search_and_open),
     ("key map invalid input", test_keymap_invalid),
     ("hotkey parsing", test_hotkey_parse),
     ("model JSON parsing", test_json_parsing),

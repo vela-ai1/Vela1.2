@@ -21,15 +21,21 @@ Windows-only and runs entirely from Python.
   into an iOS-style panel on the monitor your mouse is on.
 - **Instant commands** — common requests run locally with zero latency and need
   no API key.
-- **Typing suggestions** — matching instant commands appear as you type; pick one
-  with the mouse or keyboard, or keep typing your own request.
+- **Typing suggestions** — matching instant commands, plus matching apps, files
+  and folders from a local system-wide index, appear as you type; pick one with
+  the mouse or keyboard, or keep typing your own request.
+- **Find anything** — `find budget`, `find resume.pdf`, `find projects` looks
+  across your drives (skipping build/vendor caches) and opens or reveals the
+  closest matches.
 - **Vision agent** — connect any OpenAI-compatible chat endpoint that supports
   images; Vela takes a screenshot (with an optional faint 10% coordinate grid),
   asks for one JSON action at a time, and executes it with real mouse/keyboard
   input.
-- **Voice (optional)** — hold `Ctrl+Shift+Space` to talk; transcribe locally
-  with faster-whisper or with the OpenAI Whisper API; optionally speak replies
-  aloud.
+- **Voice built in** — hold `Ctrl+Shift+Space` to talk; the installer and
+  `run.bat` checkout ship with offline speech recognition (bundled
+  faster-whisper `base.en`) and offline Windows speech (SAPI). Spoken
+  transcripts show the same suggestions as typing; no Whisper API key needed.
+  The OpenAI Whisper API remains available as an option.
 - **Safety gate** — risky actions (delete, send, pay, passwords, closing apps,
   running `.exe` files, …) pause for confirmation with a 60-second auto-cancel.
   Optional strict "confirm every action" and "dry run" modes.
@@ -43,13 +49,25 @@ Windows-only and runs entirely from Python.
 ## Requirements
 
 - Windows 10 or Windows 11 (64-bit)
-- Python **3.13** (3.11+ should also work)
-- An internet connection only for cloud models, web searches, or OpenAI voice
+- **Installer build:** nothing else — download and run `Vela-Setup-1.0.0.exe`
+- **From source:** Python **3.13** (3.11+ should also work)
+- An internet connection only for cloud models, web searches, or OpenAI voice;
+  offline voice and instant commands work without one
 
-The project already contains a ready virtual environment in `.venv` on this
-machine. On a fresh copy, run `install.bat` or follow the manual steps below.
+### Install the Windows build (no Python needed)
 
-### Setup (fresh machine)
+Run `installer\Output\Vela-Setup-1.0.0.exe` (built with `build_installer.bat`).
+It installs Vela per-user to `%LOCALAPPDATA%\Programs\Vela` with Start Menu and
+optional desktop/startup shortcuts. Everything needed for instant commands,
+screen use, system-wide search, offline speech recognition and offline
+text-to-speech is bundled — including the `base.en` Whisper model under
+`_internal\models\base.en`.
+
+The packaged app stores its settings, logs and search index in
+`%APPDATA%\Vela\`. If you previously ran the source build with Microsoft Store
+Python, the first launch adopts that config (including DPAPI-sealed keys) once.
+
+### Setup from source (fresh machine)
 
 The easy way: double-click **`install.bat`**. It creates `.venv`, installs
 dependencies and runs the offline self-test.
@@ -58,21 +76,36 @@ Manual setup (PowerShell / cmd from the `vela` folder):
 
 ```bat
 py -3.13 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -r requirements-voice.txt
+.venv\Scripts\python.exe packaging\fetch_model.py
 .venv\Scripts\python.exe -m vela --self-test
 ```
 
-Optional voice extras:
+`requirements-voice.txt` includes the core requirements plus the voice and
+packaging packages. `packaging\fetch_model.py` downloads the bundled offline
+speech model (~145 MB) into `models\base.en`. Without them Vela still runs
+instant commands, search and screen tasks; the Voice section explains what is
+missing.
+
+To build the standalone app and installer from source:
 
 ```bat
-.venv\Scripts\python.exe -m pip install -r requirements-voice.txt
+build_exe.bat        :: -> dist\Vela\Vela.exe (one-folder build, ~530 MB)
+build_installer.bat  :: -> installer\Output\Vela-Setup-1.0.0.exe
 ```
+
+`build_installer.bat` needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`);
+it looks in `.tools\InnoSetup`, `%LOCALAPPDATA%\Programs\Inno Setup 6` and
+`%ProgramFiles(x86)%\Inno Setup 6`.
 
 ### Start Vela
 
-Double-click **`run.bat`** (or run `.venv\Scripts\pythonw.exe -m vela`). Vela
-starts quietly in the system tray; look for the small blue sparkle icon in the
-notification area. A single instance runs at a time.
+Installer build: launch **Vela** from the Start Menu, or run `Vela.exe`.
+
+Source checkout: double-click **`run.bat`** (or run
+`.venv\Scripts\pythonw.exe -m vela`). Vela starts quietly in the system tray;
+look for the small blue sparkle icon in the notification area. A single
+instance runs at a time.
 
 ---
 
@@ -84,7 +117,7 @@ notification area. A single instance runs at a time.
 | Send a request | Type in the notch and press `Enter` or the ↑ button |
 | Collapse the notch | `Esc`, click outside it, or let the auto-collapse timer run (default 10 s) |
 | Stop the running task from anywhere | Double-press `Esc` quickly |
-| Push-to-talk (voice installed) | Hold `Ctrl+Shift+Space`, release to transcribe and run |
+| Push-to-talk | Hold `Ctrl+Shift+Space`, release to transcribe and run |
 | Settings | Gear icon in the notch, or tray menu › **Settings…** |
 | Quit Vela | Power button in the notch footer, or tray menu › **Quit Vela** |
 
@@ -94,9 +127,10 @@ bubble, Vela's short messages, and one row per step (Open, Click, Type, Press,
 the collapsed state with a blue dot; it flashes green for "Done" and the pill
 turns red while listening.
 
-### Typing suggestions
+### Typing and speech suggestions
 
-Start typing in the notch and matching instant commands appear in place of the
+Start typing in the notch (or speak a command). Matching instant commands and
+matching apps, files and folders from the system index appear in place of the
 quick chips (the chips come back when the input is empty or nothing matches):
 
 - **Mouse** — click a suggestion to run it, or click a template to fill it in.
@@ -106,11 +140,25 @@ quick chips (the chips come back when the input is empty or nothing matches):
   you can edit it first.
 - **Templates** ending in `…` (`type …`, `search for …`) complete into the input
   so you can type the rest of your text/query.
-- Examples: typing `open n` suggests `open notepad`; `chr` suggests
+- **Examples:** typing `open n` suggests `open notepad`; `chr` suggests
   `open chrome`; `se` suggests `search for …`; `close f` suggests
-  `close file explorer`; `vol` suggests `volume up`/`volume down`.
-- Free-form payloads (`type hello`, `search for cute cats`) and unknown requests
-  show no suggestions and behave as usual (instant command or model task).
+  `close file explorer`; `vol` suggests `volume up`/`volume down`. Typing
+  `budget` suggests `open budget_2026.xlsx` (and other matching files/folders);
+  `find budget` suggests files and folders named like it.
+- **System index** — on startup Vela scans Start Menu shortcuts, installed
+  apps, your user folders and local drives in the background, skipping vendor
+  and build caches (`node_modules`, `vendor`, `dist-packages`, `site-packages`,
+  `obj`, `debug`, `release`, …). Results are cached in
+  `%APPDATA%\Vela\system_index.json` and refreshed on launch and every 5
+  minutes while running. The first scan takes a few seconds; the cache loads
+  instantly on later launches.
+- **Free-form payloads** (`type hello`, `search for cute cats`) show no
+  suggestions and behave as usual (instant command or model task).
+- **By voice** — the transcript is placed in the input with its suggestions
+  shown. Confident instant commands run immediately, except `open <name>` where
+  `<name>` is only an index guess (not a known app): that stays visible so you
+  can pick the right match. Auto-run tasks put the transcript into a task
+  instead of the input.
 
 ### First run
 
@@ -127,9 +175,14 @@ gate and action executor as model actions:
 
 - **Open things** — `open notepad`, `open chrome`, `open calculator`,
   `open file explorer`, `open downloads`, `open c drive`, `open this pc`,
-  `open https://example.com`, `open resume.pdf` (existing paths, Start Menu
-  shortcuts, app paths in the registry, `PATH` apps, Windows Settings pages
-  like `open bluetooth` or `open display`).
+  `open https://example.com`, `open resume.pdf` (any file/folder name known to
+  the system index, quoted paths, Start Menu shortcuts, app paths in the
+  registry, `PATH` apps, Windows Settings pages like `open bluetooth` or
+  `open display`).
+- **Find anything** — `find budget`, `find resume.pdf`, `find projects`,
+  `search files for invoice`, `look for photos`. Finds the closest matching
+  files and folders across indexed drives and opens the top match (the reply
+  lists up to three matches with their full paths).
 - **Close apps** — `close notepad`, `close file explorer`, `quit calculator`.
   Vela politely asks the app's windows to close (`WM_CLOSE`) and always asks
   for your confirmation first.
@@ -226,23 +279,28 @@ reply), and `finish`.
 
 ---
 
-## Voice (optional)
+## Voice (built in, offline)
 
-Install the extras first:
+Vela ships with offline voice out of the box: speech recognition runs locally
+with faster-whisper and a bundled `base.en` model, and spoken replies use the
+built-in Windows voice (SAPI) — no extra download and no Whisper API key.
 
-```bat
-.venv\Scripts\python.exe -m pip install -r requirements-voice.txt
-```
+- **Installer build:** already included and enabled on first launch.
+- **Source checkout:** `.venv\Scripts\python.exe -m pip install -r requirements-voice.txt`
+  and `.venv\Scripts\python.exe packaging\fetch_model.py` (the repo keeps the
+  ~145 MB model out of git).
+- **Existing configs:** when Vela upgrades an older config, bundled voice is
+  turned on once; switching it off in Settings is remembered.
 
-Then enable voice in **Settings › Voice**:
+Enable or tune it in **Settings › Voice**:
 
 - **Enable voice input** — turns on the microphone button and push-to-talk.
-- **Speech recognition** — `On this PC (faster-whisper)` runs locally and
-  privately after a one-time model download; `OpenAI Whisper API` sends audio
-  to OpenAI and needs an API key (it reuses your OpenAI key automatically when
-  OpenAI is your chat provider).
-- **Whisper model** — e.g. `base.en` (~75 MB) for English, or `small` for
-  multilingual.
+- **Speech recognition** — `On this PC (bundled, offline)` uses the included
+  `base.en` model; `OpenAI Whisper API` sends audio to OpenAI instead and needs
+  an API key (it reuses your OpenAI key automatically when OpenAI is your chat
+  provider).
+- **Whisper model** — bundled local model name (default `base.en`; the offline
+  check expects this model). The OpenAI API mode keeps its model field.
 - **Whisper API key** — only used when the chat provider is not OpenAI.
 - **Speak replies aloud** — reads Vela's messages with the built-in Windows
   voice (SAPI via pyttsx3).
@@ -250,13 +308,25 @@ Then enable voice in **Settings › Voice**:
 Ways to talk:
 
 - Click the **microphone** icon in the notch to start/stop recording.
-- **Hold `Ctrl+Shift+Space`** anywhere to push-to-talk; release to transcribe
-  and run. (`Ctrl+Shift+Space` is also one of the summon-hotkey choices in
-  General; if you select it there, the summon hotkey and push-to-talk will
-  compete — keep the default `Ctrl+Space` for voice use.)
+- **Hold `Ctrl+Shift+Space`** anywhere to push-to-talk; release to transcribe.
+  The transcript appears in the input with suggestions; confident instant
+  commands run right away, while an `open <name>` that only matched the system
+  index waits for you to pick the suggestion. (`Ctrl+Shift+Space` is also one
+  of the summon-hotkey choices in General; if you select it there, the summon
+  hotkey and push-to-talk will compete — keep the default `Ctrl+Space` for
+  voice use.)
 
-If voice extras are not installed, the Voice section shows what is missing and
-the microphone button explains how to enable it.
+To verify the offline voice stack (from a terminal):
+
+```bat
+.venv\Scripts\python.exe -m vela --voice-check %TEMP%\vela_voice_check.json
+dist\Vela\Vela.exe --allow-multiple --voice-check %TEMP%\vela_voice_check.json
+```
+
+It synthesizes a short test sentence, transcribes it with the bundled model,
+speaks a confirmation and writes a JSON report (exit code 0 when both STT and
+TTS work). If the audio device is busy or no microphone is present, Settings ›
+Voice and the Diagnostics log show the exact error.
 
 ---
 
@@ -446,14 +516,18 @@ faster-whisper modes work offline.
 
 Run with `.venv\Scripts\python.exe -m vela ...`:
 
+`, or `Vela.exe ...` for the packaged build:
+
 | Flag | Effect |
 | --- | --- |
 | `--version` | Print version and exit |
-| `--self-test` | Run offline backend self-tests and exit (16 checks) |
+| `--self-test` | Run offline backend self-tests and exit (17 checks) |
 | `--debug` | Verbose logging to console + `vela.log` |
 | `--preview [idle\|done\|confirm\|error\|welcome\|collapsed]` | Open the notch with sample content (UI development / screenshots; stays pinned open) |
 | `--settings` | Open the Settings panel on launch |
-| `--allow-multiple` | Internal: bypass the single-instance lock (used by previews) |
+| `--allow-multiple` | Internal: bypass the single-instance lock (used by previews and CLI checks) |
+| `--voice-check OUT.json` | Internal diagnostic: synthesize → transcribe → speak a test sentence, write JSON report, exit 0 on success |
+| `--quit` | Ask a running Vela instance to exit gracefully (used by the installer/uninstaller) |
 
 For troubleshooting startup, run
 `.venv\Scripts\python.exe -m vela --debug` from a terminal so Python errors
@@ -466,13 +540,21 @@ are visible, or read the log file path shown in **Settings › Diagnostics**.
 ```
 vela/
   run.bat, install.bat         Windows launchers
+  build_exe.bat                PyInstaller build -> dist\Vela\Vela.exe
+  build_installer.bat          Inno Setup build -> installer\Output\Vela-Setup-1.0.0.exe
   run_vela.pyw                 pythonw launcher (also used by Start with Windows)
   requirements.txt             core dependencies
-  requirements-voice.txt       optional voice dependencies
+  requirements-voice.txt       core + bundled voice + packaging dependencies
+  packaging/
+    vela.spec                  PyInstaller one-folder spec (bundles models\base.en)
+    fetch_model.py             download bundled faster-whisper base.en (~145 MB)
+    make_icon.py               render assets\vela.ico + vela-256.png
+  installer/Vela.iss           Inno Setup script (per-user install, shortcuts)
+  models/base.en/              bundled offline speech model (git-ignored, ~145 MB)
   vela/
     app.py                     startup, controller, CLI flags, hotkeys/tray, log reveal
-    config.py                  settings schema, atomic load/save, key migration
-    paths.py, secrets.py       data locations (incl. Store Python redirection), DPAPI sealing
+    config.py                  settings schema (incl. voice migration), atomic load/save, key migration
+    paths.py, secrets.py       data locations (incl. Store Python redirection, legacy adoption), DPAPI sealing
     log.py, theme.py           logging/crash hooks, iOS dark palette + geometry
     api/                       API / MODEL LAYER
       providers.py             provider presets (OpenAI, NVIDIA, OpenRouter,
@@ -482,9 +564,10 @@ vela/
       response.py              reply JSON extraction + action normalization
     core/                      AGENT LOGIC
       agent.py                 task runner (instant commands + vision loop)
-      commands.py              instant command parser + typing suggestions
+      commands.py              instant command parser, find, typing/speech suggestions
+      indexer.py               system-wide search index (apps/files/folders, faster-whisper-free JSON cache)
       actions.py, safety.py    action execute/describe + confirmation rules
-      voice.py, tts.py         optional recording/STT and speech
+      voice.py, tts.py         offline recording/STT (bundled model) and SAPI speech
     ui/                        INTERFACE
       notch.py                 pill, expanded panel, suggestions, confirm card
       settings.py              Settings (Model, Voice, Behaviour, General, Diagnostics)
@@ -493,7 +576,7 @@ vela/
     winapi/                    WINDOWS INTEGRATION
       input.py, hotkeys.py, screenshot.py, windows.py,
       apps.py, dpi.py, single_instance.py
-    selftest.py                offline self-tests (16 checks)
+    selftest.py                offline self-tests (17 checks)
 ```
 
 ### Where to look when troubleshooting
@@ -543,10 +626,11 @@ vela/
   wide before being sent.
 - **App runs twice / exits immediately** — Vela is single-instance by design;
   launching it again just exits. Use the tray icon or the hotkey.
-- **Microphone/voice not working** — install `requirements-voice.txt`; check
-  Windows microphone privacy permissions; if faster-whisper's first model
-  download fails, check the network or pre-download it, or switch to the
-  OpenAI Whisper API in Settings.
+- **Microphone/voice not working** — in the installer build voice is bundled; in
+  a source checkout install `requirements-voice.txt` and run
+  `packaging\fetch_model.py`. Check Windows microphone privacy permissions, then
+  run `--voice-check` (see **Voice**) to see the exact error. You can always
+  switch to the OpenAI Whisper API in Settings.
 - **Start with Windows doesn't launch** — the toggle writes
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Vela` pointing at your
   `.venv\Scripts\pythonw.exe` and `run_vela.pyw`. If you move the project
@@ -569,6 +653,7 @@ vela/
   actions always ask for confirmation.
 - No bundled telemetry, accounts, or cloud service of its own.
 
-To package Vela as a standalone `.exe` (optional), install PyInstaller in the
-venv and build from `run_vela.pyw` with `--noconsole --windowed`; the app
-already handles frozen paths for the startup command line.
+Build outputs live on `D:` (or wherever you clone): `dist\Vela\Vela.exe`
+(one-folder PyInstaller build with bundled offline voice model) and
+`installer\Output\Vela-Setup-1.0.0.exe` (Inno Setup installer). Both `build/`,
+`dist/`, `models/`, `.tools/` and installer output are git-ignored.

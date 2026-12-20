@@ -528,19 +528,19 @@ class SettingsWindow(QWidget):
         )
 
         self.stt_combo = self._combo(
-            [("On this PC (faster-whisper)", "local"), ("OpenAI Whisper API", "api")],
+            [("On this PC (bundled, offline)", "local"), ("OpenAI Whisper API", "api")],
             str(v.get("engine", "local")), 220,
         )
         self.stt_combo.setEnabled(voice_ok)
         self.stt_combo.currentIndexChanged.connect(self._on_stt_engine)
         self.stt_row = _row("Speech recognition", self.stt_combo,
-                            "Local is private and free after a one-time model download.")
+                            "Runs offline with the bundled model. No API key needed.")
 
         self.local_model_edit = self._line(str(v.get("local_model", "base.en")), 170, "base.en")
         self.local_model_edit.setEnabled(voice_ok and v.get("engine", "local") == "local")
         self.local_model_edit.editingFinished.connect(self._on_local_model)
         self.local_model_row = _row("Whisper model", self.local_model_edit,
-                                    "base.en (~75 MB) · small (multilingual). Downloads on first use.")
+                                    "base.en is bundled (~145 MB). Other names download on first use.")
 
         self.voice_key_edit = self._line("", 200)
         self.voice_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -559,7 +559,7 @@ class SettingsWindow(QWidget):
             self.tts_sw.toggled.connect(lambda x: self._save("voice", "speak", bool(x)))
         self.tts_row = _row(
             "Speak replies aloud", self.tts_sw,
-            "Reads answers with the built-in Windows voice." if tts_ok
+            "Reads answers aloud offline with the built-in Windows voice." if tts_ok
             else "Needs pyttsx3: pip install -r requirements-voice.txt",
         )
 

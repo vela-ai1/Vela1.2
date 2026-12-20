@@ -146,6 +146,8 @@ def describe_action(action: dict, bounds: Bounds | None = None) -> tuple[str, st
         return "Wait", f"{int(a.get('ms', 500))} ms"
     if t == "open":
         return "Open", _clip_text(a.get("target", ""), 40)
+    if t == "find":
+        return "Find", _clip_text(a.get("query", ""), 40)
     if t == "focus_window":
         return "Switch to", _clip_text(a.get("title", a.get("query", "")), 40)
     if t == "close_app":
@@ -190,12 +192,14 @@ def execute_action(action: dict, bounds: Bounds, cancel: Callable[[], bool] | No
     t = a.get("type")
     title, detail = describe_action(a, bounds)
     supported = ("click", "move", "drag", "type", "key", "scroll", "wait", "open",
-                 "close_app", "focus_window", "screenshot", "finish", "ask")
+                 "find", "close_app", "focus_window", "screenshot", "finish", "ask")
     if t not in supported:
         return False, f"Unsupported action: {t!r}"
     # Validate before any dry-run shortcut so bad plans never look successful.
     if t == "type" and not a.get("text", ""):
         return False, "Nothing to type."
+    if t == "find" and not a.get("query", ""):
+        return False, "Find needs something to look for."
     if t == "close_app" and not a.get("target", ""):
         return False, "Close needs an app name."
     if t == "key":
@@ -284,6 +288,36 @@ def execute_action(action: dict, bounds: Bounds, cancel: Callable[[], bool] | No
                 raise ActionError("Open needs a target.")
             label = apps.open_target(target)
             return True, f"Opened {label}"
+
+        if t == "find":
+            query = str(a.get("query", "")).strip()
+            if not query:
+                raise ActionError("Find needs something to look for.")
+            from . import indexer
+
+            hits = indexer.search(query, limit=5)
+            if not hits:
+                return False, f"I couldn't find anything called “{_clip(query, 40)}”."
+            if len(hits) == 1:
+                hit = hits[0]
+                where = "Start menu" if hit.path.casefold().startswith("shell:") else hit.path
+                return True, _clip(f"Found {hit.name} — {where}", 190)
+            parts: list[str] = []
+            for hit in hits[:3]:
+                parent = ""
+                if not hit.path.casefold().startswith("shell:"):
+                    import os
+
+                    parent = os.path.dirname(hit.path)
+                    home = os.path.expanduser("~")
+                    if parent.casefold().startswith(home.casefold()):
+                        parent = "~" + parent[len(home):]
+                    if len(parent) > 32:
+                        parent = "…" + parent[-31:]
+                parts.append(f"{hit.name} ({parent})" if parent else hit.name)
+            more = f" +{len(hits) - 3} more" if len(hits) > 3 else ""
+            lead = f"Found {len(hits)}{'+' if len(hits) >= 5 else ''}"
+            return True, _clip(f"{lead}: " + "; ".join(parts) + more, 190)
 
         if t == "close_app":
             query = str(a.get("target", "")).strip()

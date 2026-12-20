@@ -432,19 +432,37 @@ class _CollapsedView(QWidget):
 # ------------------------------------------------------------------ suggestions
 
 class SuggestionRow(QAbstractButton):
-    """One command completion row, e.g. “open notepad”."""
+    """One suggestion row: a command, an app, or a file/folder to open."""
 
-    def __init__(self, text: str, parent: QWidget | None = None):
+    def __init__(self, item, parent: QWidget | None = None):
         super().__init__(parent)
-        self._text = text
-        shown = text.rstrip()
-        self._label = shown + " …" if text.endswith(" ") else shown
+        if isinstance(item, str):
+            self._value = item
+            raw = item.rstrip()
+            self._label = raw + " …" if item.endswith(" ") else item
+            self._hint = ""
+            self._template = item.endswith(" ")
+        else:
+            self._value = str(getattr(item, "value", ""))
+            self._label = str(getattr(item, "label", "") or self._value)
+            self._hint = str(getattr(item, "hint", "") or "")
+            self._template = bool(getattr(item, "template", False))
+        if self._template and not self._label.rstrip().endswith("…"):
+            self._label = self._label.rstrip() + " …"
         self._selected = False
         self._f = font(13)
+        self._fh = font(11)
         self.setFixedHeight(32)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        if self._hint:
+            self.setToolTip(f"{self._label}\n{self._hint}")
+        else:
+            self.setToolTip(self._label)
+
+    def value(self) -> str:
+        return self._value
 
     def set_selected(self, selected: bool) -> None:
         if self._selected != selected:
@@ -471,15 +489,31 @@ class SuggestionRow(QAbstractButton):
         w = pm.width() / pm.devicePixelRatio()
         h = pm.height() / pm.devicePixelRatio()
         p.drawPixmap(QPointF(11.0, (self.height() - h) / 2.0), pm)
+
+        hint = self._hint
+        hint_w = 0.0
+        if hint:
+            fmh = QFontMetrics(self._fh)
+            hint_w = min(float(fmh.horizontalAdvance(hint)), max(60.0, self.width() * 0.42))
+            hint = fmh.elidedText(hint, Qt.TextElideMode.ElideLeft, int(hint_w))
+        label_right = self.width() - 12.0 - (hint_w + 12.0 if hint else 0.0)
+        label_w = max(24.0, label_right - 34.0)
+        fml = QFontMetrics(self._f)
+        label = fml.elidedText(self._label, Qt.TextElideMode.ElideRight, int(label_w))
         p.setPen(QColor(T.TEXT if hot else "#C9C9D2"))
         p.setFont(self._f)
-        p.drawText(QRectF(34.0, 0.0, self.width() - 46.0, float(self.height())),
-                   int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self._label)
+        p.drawText(QRectF(34.0, 0.0, label_w, float(self.height())),
+                   int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), label)
+        if hint:
+            p.setPen(QColor(T.TEXT_3))
+            p.setFont(self._fh)
+            p.drawText(QRectF(self.width() - 12.0 - hint_w, 0.0, hint_w, float(self.height())),
+                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), hint)
         p.end()
 
 
 class SuggestionsPanel(QWidget):
-    """Compact list of instant-command completions shown while typing."""
+    """Compact list of command + local-index suggestions shown while typing."""
 
     picked = Signal(str)
     ROW_H = 32
@@ -495,7 +529,7 @@ class SuggestionsPanel(QWidget):
         self._rows: list[SuggestionRow] = []
         self.hide()
 
-    def set_items(self, items: list[str]) -> None:
+    def set_items(self, items: list) -> None:
         while self._lay.count():
             item = self._lay.takeAt(0)
             w = item.widget()
@@ -503,9 +537,10 @@ class SuggestionsPanel(QWidget):
                 w.setParent(None)
                 w.deleteLater()
         self._rows = []
-        for text in items:
-            row = SuggestionRow(text, self)
-            row.clicked.connect(lambda _checked=False, t=text: self.picked.emit(t))
+        for entry in items:
+            row = SuggestionRow(entry, self)
+            value = row.value()
+            row.clicked.connect(lambda _checked=False, v=value: self.picked.emit(v))
             self._lay.addWidget(row)
             self._rows.append(row)
         if not items:
@@ -532,7 +567,12 @@ class ExpandedView(QWidget):
         self._chips_visible = True
         self._confirm_card: ConfirmCard | None = None
         self._sug_items: list[str] = []
+        self._sug_data: list[commands.Suggestion] = []
         self._sug_sel = -1
+        self._sug_timer = QTimer(self)
+        self._sug_timer.setSingleShot(True)
+        self._sug_timer.setInterval(110)
+        self._sug_timer.timeout.connect(self._refresh_index_suggestions)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -703,21 +743,44 @@ class ExpandedView(QWidget):
     def _on_text(self, text: str) -> None:
         self.send.setEnabled(bool(text.strip()) and not self._locked)
         self._sug_sel = -1
-        self._set_suggestions(
-            commands.suggest_commands(text, limit=4) if not self._locked else []
-        )
+        if self._locked:
+            self._sug_timer.stop()
+            self._set_suggestions([])
+        else:
+            # Instant command completions first; indexed files/apps/folders are
+            # appended once typing pauses briefly so the field stays snappy.
+            self._set_suggestions(commands.suggest_all(text, limit=4, include_index=False))
+            self._sug_timer.start()
         self.notch_ref.on_user_typing()
 
+    def _refresh_index_suggestions(self) -> None:
+        if self._locked:
+            return
+        text = self.input.text()
+        self._set_suggestions(commands.suggest_all(text, limit=4))
+
+    def apply_transcript(self, text: str) -> None:
+        """Show a finished transcript with its full suggestions immediately."""
+        self._sug_timer.stop()
+        self._sug_sel = -1
+        self.input.blockSignals(True)
+        self.input.setText(text)
+        self.input.blockSignals(False)
+        self._set_suggestions(commands.suggest_all(text, limit=4))
+        self.set_send_enabled(bool(text.strip()))
+
     # -------------------------------------------------------------- suggestions
-    def _set_suggestions(self, items: list[str]) -> None:
-        if items == self._sug_items:
+    def _set_suggestions(self, items: list[commands.Suggestion]) -> None:
+        values = [s.value for s in items]
+        if values == self._sug_items:
             if self._sug_sel != -1:
                 self._sug_sel = -1
                 self.suggestions.set_selected(-1)
             return
-        self._sug_items = list(items)
+        self._sug_items = values
+        self._sug_data = list(items)
         self._sug_sel = -1
-        self.suggestions.set_items(self._sug_items)
+        self.suggestions.set_items(self._sug_data)
         self._apply_quick_visibility()
         self.notch_ref.on_content_changed()
 
@@ -732,7 +795,9 @@ class ExpandedView(QWidget):
         self._pick_suggestion(text)
 
     def _pick_suggestion(self, text: str) -> None:
-        if text.endswith(" "):
+        item = next((s for s in self._sug_data if s.value == text), None)
+        is_template = bool(item.template) if item is not None else text.endswith(" ")
+        if is_template or text.endswith(" "):
             self._complete_suggestion(text)
         else:
             self._run_text(text)
@@ -752,11 +817,20 @@ class ExpandedView(QWidget):
             self.input.setPlaceholderText(placeholder)
         self._locked = not enabled
         self._sug_sel = -1
-        self._set_suggestions(
-            commands.suggest_commands(self.input.text(), limit=4) if enabled else []
-        )
+        self._sug_timer.stop()
+        if enabled:
+            self._set_suggestions(
+                commands.suggest_all(self.input.text(), limit=4, include_index=False)
+            )
+            if self.input.text().strip():
+                self._sug_timer.start()
+        else:
+            self._set_suggestions([])
         self._apply_quick_visibility()
         self.set_send_enabled(enabled and bool(self.input.text().strip()))
+
+    def has_suggestions(self) -> bool:
+        return bool(self._sug_items) and not self._locked
 
     def focus_input(self) -> None:
         self.input.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -932,6 +1006,7 @@ class NotchWindow(QWidget):
         self._ty = 0
         self._ever_active = False
         self._focus_grace = 0.0
+        self._quitting = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -1217,8 +1292,16 @@ class NotchWindow(QWidget):
             return
         super().keyPressEvent(event)
 
+    def allow_quit(self) -> None:
+        """Let the next close event through (Vela is really quitting)."""
+        self._quitting = True
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        # Alt+F4 on the notch should only tuck it away, never quit Vela.
+        # Alt+F4 on the notch should only tuck it away, never quit Vela —
+        # unless Vela itself is quitting (tray Quit, --quit, uninstall/update).
+        if self._quitting:
+            event.accept()
+            return
         event.ignore()
         self.collapse()
 
@@ -1451,6 +1534,20 @@ class NotchWindow(QWidget):
 
     def set_input_text(self, text: str) -> None:
         self.expanded.input.setText(text)
+
+    def show_transcript(self, text: str) -> bool:
+        """Put spoken text into the input with suggestions; returns if any show."""
+        text = (text or "").strip()
+        if not self._expanded:
+            self.summon()
+        ex = self.expanded
+        if self._busy:
+            return False
+        ex.apply_transcript(text)
+        ex.input.setFocus(Qt.FocusReason.OtherFocusReason)
+        ex.input.setCursorPosition(len(text))
+        self.on_content_changed()
+        return ex.has_suggestions()
 
     def show_voice_error(self, message: str) -> None:
         if not self._expanded:

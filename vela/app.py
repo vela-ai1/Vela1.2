@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 
 from . import APP_NAME, __version__, theme as T
 from .config import Config
-from .core import tts, voice
+from .core import commands, tts, voice
 from .core.agent import TaskRunner
 from .log import install_crash_hooks, set_crash_notifier, set_verbose, setup_logging
 from .paths import ensure_dirs
@@ -99,6 +99,8 @@ class VelaController(QObject):
         self._hotkey_thread: HotkeyThread | None = None
         self._hook: KeyboardHook | None = None
         self._hotkey_ok = True
+        self._last_say = ""
+        self._index_timer: QTimer | None = None
 
         self.voice_ok, self.voice_msg = voice.voice_supported()
         self.speaker = tts.Speaker()
@@ -124,6 +126,21 @@ class VelaController(QObject):
         self._start_hook()
         self._register_hotkey()
         self.notch.show_collapsed()
+        self._start_system_index()
+
+    def _start_system_index(self) -> None:
+        """Warm the whole-system app/file/folder index in the background."""
+        try:
+            from .core import indexer
+
+            indexer.refresh_async()
+            timer = QTimer(self)
+            timer.setInterval(300_000)
+            timer.timeout.connect(lambda: indexer.refresh_async())
+            timer.start()
+            self._index_timer = timer
+        except Exception:  # noqa: BLE001
+            log.exception("could not start system index")
 
     # ------------------------------------------------------------ hotkey + hook
     def _start_hook(self) -> None:
@@ -225,6 +242,7 @@ class VelaController(QObject):
 
     def start_task(self, text: str) -> None:
         self.speaker.stop()
+        self._last_say = ""
         cfg = Config(self.cfg.snapshot())
         runner = TaskRunner(text, cfg, self)
         runner.sig_say.connect(self._on_say)
@@ -242,6 +260,7 @@ class VelaController(QObject):
         log.debug("say: %d chars", len(text))
         if not text:
             return
+        self._last_say = text
         self.notch.task_say(text)
         if self.cfg.get("voice", "speak", False):
             self.speaker.speak(text)
@@ -254,6 +273,13 @@ class VelaController(QObject):
         log.debug("task message: %r", message[:200])
         runner, self.runner = self.runner, None
         self.notch.task_finished(ok, message)
+        if (
+            message
+            and message != "Stopped."
+            and message != self._last_say
+            and self.cfg.get("voice", "speak", False)
+        ):
+            self.speaker.speak(message)
         if runner is not None:
             runner.wait(1500)
             runner.deleteLater()
@@ -340,6 +366,24 @@ class VelaController(QObject):
         th.finished.connect(th.deleteLater)
         th.start()
 
+    def _open_confident(self, target: str) -> bool:
+        """True when a spoken “open …” target is a known app (not an index guess)."""
+        try:
+            from .winapi import apps
+
+            apps.resolve(str(target), use_index=False)
+            return True
+        except Exception:
+            return False
+
+    def _instant_speech_ready(self, instant: commands.Instant) -> bool:
+        if instant.reply is not None:
+            return True
+        for act in instant.actions:
+            if str(act.get("type", "")) == "open" and not self._open_confident(act.get("target", "")):
+                return False
+        return True
+
     def _on_transcribed(self, text: str) -> None:
         self._transcribing = False
         self.notch.set_transcribing(False)
@@ -349,7 +393,17 @@ class VelaController(QObject):
             return
         if self.runner is not None and self.runner.isRunning():
             return
-        self.start_task(text)
+        instant = commands.parse_instant(text)
+        # Show what was heard in the input with matching suggestions. Complete
+        # instant commands run hands-free; things that need a choice (files,
+        # apps, partial phrases) stay visible so the user can pick a suggestion.
+        has_suggestions = self.notch.show_transcript(text)
+        if has_suggestions:
+            auto_run = instant is not None and self._instant_speech_ready(instant)
+        else:
+            auto_run = True
+        if auto_run:
+            self.start_task(text)
 
     def _on_transcribe_failed(self, message: str) -> None:
         self._transcribing = False
@@ -452,6 +506,12 @@ class VelaController(QObject):
     def shutdown(self) -> None:
         log.info("Vela shutting down")
         try:
+            # Allow the quit's close event through (the notch normally ignores
+            # close events so Alt+F4 only hides it and Qt's quit() would hang).
+            self.notch.allow_quit()
+        except Exception:
+            pass
+        try:
             self.speaker.stop()
         except Exception:
             pass
@@ -478,6 +538,18 @@ class VelaController(QObject):
                 pass
         try:
             self.tray.icon.hide()
+        except Exception:
+            pass
+        if self._index_timer is not None:
+            try:
+                self._index_timer.stop()
+            except Exception:
+                pass
+            self._index_timer = None
+        try:
+            from .core import indexer
+
+            indexer.stop_background(timeout=0.8)
         except Exception:
             pass
         try:
@@ -541,11 +613,24 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                    help="show the notch with sample content (done|confirm|error|idle|welcome|collapsed)")
     p.add_argument("--settings", action="store_true", help="open the Settings panel on launch")
     p.add_argument("--self-test", action="store_true", help="run offline backend self-tests and exit")
+    p.add_argument("--voice-check", metavar="OUT", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--quit", action="store_true", help="ask a running Vela instance to quit and exit")
     p.add_argument("--allow-multiple", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
 
 
+def _ensure_std_streams() -> None:
+    """Windowed (no-console) builds may have no stdout/stderr objects."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name, None) is None:
+            try:
+                setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_std_streams()
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     if args.version:
         print(f"{APP_NAME} {__version__}")
@@ -555,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
     install_crash_hooks()
     dpi.enable_per_monitor_dpi()
 
+    if args.voice_check:
+        return voice.run_voice_check(args.voice_check)
+
     if args.self_test:
         from .selftest import run_self_test
 
@@ -562,6 +650,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if sys.platform != "win32":
         print("Vela runs on Windows only.")
+        return 1
+
+    if args.quit:
+        if single_instance.QuitSignal.request():
+            log.info("Asked the running Vela instance to quit.")
+            return 0
+        log.info("--quit: no running Vela instance answered.")
         return 1
 
     instance = None
@@ -585,6 +680,21 @@ def main(argv: list[str] | None = None) -> int:
     log.info("Vela %s starting (verbose logging %s)", __version__, "on" if verbose else "off")
     controller = VelaController(app, cfg, args)
 
+    quit_signal = None
+    if not args.allow_multiple:
+        quit_signal = single_instance.QuitSignal()
+        if quit_signal.create():
+            def _poll_quit() -> None:
+                if quit_signal is not None and quit_signal.poll():
+                    log.info("Quit requested by another process.")
+                    controller.quit()
+
+            quit_timer = QTimer(app)
+            quit_timer.setInterval(250)
+            quit_timer.timeout.connect(_poll_quit)
+            quit_timer.start()
+            app._vela_quit_timer = quit_timer  # type: ignore[attr-defined]
+
     if args.preview:
         QTimer.singleShot(450, lambda: controller.run_preview(args.preview))
     elif not bool(cfg.data.get("onboarding_done", False)):
@@ -602,5 +712,7 @@ def main(argv: list[str] | None = None) -> int:
         return int(app.exec())
     finally:
         controller.shutdown()
+        if quit_signal is not None:
+            quit_signal.close()
         if instance is not None:
             instance.release()

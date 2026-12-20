@@ -1,6 +1,9 @@
-# Optional voice extras — install with:
-#   .venv\Scripts\python.exe -m pip install -r requirements-voice.txt
+# Vela voice + build dependencies (Python 3.13, Windows)
+-r requirements.txt
 sounddevice>=0.5
 numpy>=1.26
 faster-whisper>=1.0
 pyttsx3>=2.90
+pywin32>=306
+pyinstaller>=6.10
+Pillow>=10
