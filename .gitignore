@@ -29,6 +29,9 @@ build/
 dist/
 build_log.txt
 installer/Output/
+/Vela.exe
+/_internal/
+/Vela-Setup-*.exe
 *.egg-info/
 *.spec
 !packaging/vela.spec
