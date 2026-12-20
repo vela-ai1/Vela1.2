@@ -1,0 +1,6 @@
+# Optional voice extras — install with:
+#   .venv\Scripts\python.exe -m pip install -r requirements-voice.txt
+sounddevice>=0.5
+numpy>=1.26
+faster-whisper>=1.0
+pyttsx3>=2.90
