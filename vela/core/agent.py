@@ -239,8 +239,14 @@ class TaskRunner(QThread):
             })
 
             try:
-                raw = pl.chat(messages)
+                raw = pl.chat(messages, cancel=self._cancel)
+            except api_client.PlannerCancelled:
+                self._finish(False, "Stopped.")
+                return
             except api_client.PlannerError as exc:
+                if self._cancel.is_set():
+                    self._finish(False, "Stopped.")
+                    return
                 self._finish(False, str(exc))
                 return
             if self._cancel.is_set():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import requests
@@ -11,6 +12,10 @@ from ..config import Config
 
 class PlannerError(RuntimeError):
     """User-presentable error from the model endpoint."""
+
+
+class PlannerCancelled(PlannerError):
+    """The user pressed Stop while a model request was in flight."""
 
 
 def _endpoint(base_url: str) -> str:
@@ -64,17 +69,9 @@ class Planner:
             base = f"Request failed ({status})."
         return f"{base} {detail}" if detail else base
 
-    def chat(self, messages: list[dict], max_tokens: int = 1400, temperature: float = 0.1,
-             timeout: tuple[float, float] = (8, 100)) -> str:
+    def _post(self, payload: dict[str, Any], timeout: tuple[float, float]) -> str:
         if not self.base:
             raise PlannerError("No model endpoint is configured. Open Settings to set one up.")
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": False,
-        }
         try:
             resp = requests.post(
                 self.base + "/chat/completions", json=payload,
@@ -121,6 +118,48 @@ class Planner:
         if not text:
             raise PlannerError("The model returned an empty reply.")
         return text
+
+    def chat(self, messages: list[dict], max_tokens: int = 1400, temperature: float = 0.1,
+             timeout: tuple[float, float] = (8, 100),
+             cancel: threading.Event | None = None) -> str:
+        if not self.base:
+            raise PlannerError("No model endpoint is configured. Open Settings to set one up.")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if cancel is None:
+            return self._post(payload, timeout)
+        if cancel.is_set():
+            raise PlannerCancelled("Stopped.")
+
+        # A non-streaming chat completion blocks until the model finishes, and
+        # the Stop button must not wait for that.  Do the HTTP work on a daemon
+        # helper and let the task thread abandon it as soon as cancel is set;
+        # the late reply is ignored and the helper exits on its own timeout.
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _work() -> None:
+            try:
+                box["text"] = self._post(payload, timeout)
+            except BaseException as exc:  # noqa: BLE001
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=_work, name="vela-model-request", daemon=True).start()
+        while not done.wait(0.04):
+            if cancel.is_set():
+                raise PlannerCancelled("Stopped.")
+        if cancel.is_set():
+            raise PlannerCancelled("Stopped.")
+        if "error" in box:
+            raise box["error"]
+        return str(box.get("text", ""))
 
     def ping(self) -> str:
         reply = self.chat(

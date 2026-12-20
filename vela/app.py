@@ -269,6 +269,7 @@ class VelaController(QObject):
         self.answer_confirm(False)
 
     def stop_current(self) -> None:
+        log.debug("stop requested")
         self.speaker.stop()
         if self.runner is not None and self.runner.isRunning():
             self.runner.cancel()

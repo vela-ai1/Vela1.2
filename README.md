@@ -449,7 +449,7 @@ Run with `.venv\Scripts\python.exe -m vela ...`:
 | Flag | Effect |
 | --- | --- |
 | `--version` | Print version and exit |
-| `--self-test` | Run offline backend self-tests and exit (15 checks) |
+| `--self-test` | Run offline backend self-tests and exit (16 checks) |
 | `--debug` | Verbose logging to console + `vela.log` |
 | `--preview [idle\|done\|confirm\|error\|welcome\|collapsed]` | Open the notch with sample content (UI development / screenshots; stays pinned open) |
 | `--settings` | Open the Settings panel on launch |
@@ -493,7 +493,7 @@ vela/
     winapi/                    WINDOWS INTEGRATION
       input.py, hotkeys.py, screenshot.py, windows.py,
       apps.py, dpi.py, single_instance.py
-    selftest.py                offline self-tests (15 checks)
+    selftest.py                offline self-tests (16 checks)
 ```
 
 ### Where to look when troubleshooting

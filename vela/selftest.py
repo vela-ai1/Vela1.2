@@ -424,6 +424,73 @@ def test_windows_module() -> None:
     assert windows.close_windows("zzqqxnonexistentapp123") == []
 
 
+def test_planner_cancel() -> None:
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from .api import client
+
+    release = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length:
+                self.rfile.read(length)
+            release.wait(5.0)
+            body = json.dumps({
+                "choices": [{"message": {"content": '{"action":{"type":"finish","summary":"late"}}'}}]
+            }).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        planner = client.Planner({
+            "model": {
+                "provider": "custom",
+                "model": "slow-test",
+                "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                "_api_key": "",
+                "_provider_info": {"needs_key": False},
+            }
+        })
+        for _ in range(2):
+            cancel = threading.Event()
+            timer = threading.Timer(0.15, cancel.set)
+            timer.start()
+            started = time.monotonic()
+            try:
+                planner.chat(
+                    [{"role": "user", "content": "hi"}],
+                    timeout=(2, 5), cancel=cancel,
+                )
+            except client.PlannerCancelled:
+                pass
+            else:
+                raise AssertionError("slow request should have been cancelled")
+            finally:
+                timer.cancel()
+            elapsed = time.monotonic() - started
+            assert elapsed < 1.0, f"cancel took {elapsed:.2f}s"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
 def test_voice_and_tts_capabilities() -> None:
     from .config import Config
     from .core import tts, voice
@@ -450,6 +517,7 @@ TESTS = [
     ("key map invalid input", test_keymap_invalid),
     ("hotkey parsing", test_hotkey_parse),
     ("model JSON parsing", test_json_parsing),
+    ("model request cancellation", test_planner_cancel),
     ("actions + safety gate", test_actions_and_safety),
     ("app resolver", test_resolver),
     ("screen capture + grid", test_screenshot),
